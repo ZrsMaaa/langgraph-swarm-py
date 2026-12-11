@@ -1,9 +1,10 @@
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from langchain.agents import AgentState, create_agent
 from langchain.chat_models import BaseChatModel
-from langchain.messages import AIMessage
+from langchain.messages import AIMessage, ToolCall, ToolMessage
 from langchain.tools import BaseTool
 from langchain_core.callbacks.manager import CallbackManagerForLLMRun
 from langchain_core.messages.base import BaseMessage
@@ -43,6 +44,69 @@ class FakeChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> "FakeChatModel":
         return self
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [("transfer_to_bob",)],
+        [("lookup",), ("transfer_to_bob",)],
+        [("lookup", "transfer_to_bob")],
+        [("transfer_to_bob", "lookup")],
+    ],
+)
+def test_handoff_pairs_every_call_seen_by_the_destination(
+    turns: list[tuple[str, ...]],
+) -> None:
+    """Check the actual input to Bob's model after Alice calls tools in one turn."""
+    executions: list[str] = []
+    received: list[list[BaseMessage]] = []
+
+    def lookup() -> str:
+        """Read the report period."""
+        executions.append("lookup")
+        return "FY2024"
+
+    class ReceivingModel(FakeChatModel):
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            received.append(messages.copy())
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    sender = FakeChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[ToolCall(id=name, name=name, args={}) for name in turn],
+            )
+            for turn in turns
+        ]
+    )
+    receiver = ReceivingModel(responses=[AIMessage(content="Reviewed")])
+    alice = create_agent(
+        sender, tools=[lookup, create_handoff_tool(agent_name="Bob")], name="Alice"
+    )
+    bob = create_agent(receiver, name="Bob")
+    graph = create_swarm([alice, bob], default_active_agent="Alice").compile()
+    graph.invoke({"messages": [("user", "Review the report")]})
+
+    names = [name for turn in turns for name in turn]
+    assert executions == [name for name in names if name == "lookup"]
+    (request,) = received
+    requested = [
+        call["id"]
+        for msg in request
+        if isinstance(msg, AIMessage)
+        for call in msg.tool_calls
+    ]
+    answered = [msg.tool_call_id for msg in request if isinstance(msg, ToolMessage)]
+    assert sorted(requested) == sorted(names)
+    assert sorted(answered) == sorted(requested)
 
 
 def test_basic_swarm() -> None:
