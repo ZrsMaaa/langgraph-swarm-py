@@ -239,3 +239,7 @@ workflow = add_active_agent_router(
 # compile the workflow
 app = workflow.compile()
 ```
+
+If each wrapper passes only the newest user message, the child can keep its own conversation across handoffs. Compile the child with `checkpointer=True`, compile the parent with a checkpointer, and invoke the parent with the same `thread_id` on each turn. Give each agent a stable wrapper node and call its child once there. Return only the messages you want other agents to see.
+
+The [private history example](examples/private_history.py) runs Alice → Bob → Alice with local replies and compares both child persistence modes. It also starts a second thread to check that the first conversation stays separate. See [per-thread subgraph persistence](https://docs.langchain.com/oss/python/langgraph/use-subgraphs#per-thread) for the limits on parallel calls.
