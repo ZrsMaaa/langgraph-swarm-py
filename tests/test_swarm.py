@@ -1,14 +1,16 @@
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from langchain.agents import AgentState, create_agent
 from langchain.chat_models import BaseChatModel
-from langchain.messages import AIMessage
+from langchain.messages import AIMessage, AnyMessage
 from langchain.tools import BaseTool
 from langchain_core.callbacks.manager import CallbackManagerForLLMRun
 from langchain_core.messages.base import BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import add_messages
+from pydantic import BaseModel
 
 from langgraph_swarm import create_handoff_tool, create_swarm
 
@@ -148,8 +150,51 @@ def test_basic_swarm() -> None:
     assert turn_2["active_agent"] == "Alice"
 
 
-def test_basic_swarm_pydantic() -> None:
-    """Test a basic swarm with Pydantic state schema."""
+def test_swarm_with_pydantic_parent_state() -> None:
+    class ParentState(BaseModel):
+        messages: Annotated[list[AnyMessage], add_messages]
+        active_agent: str | None = None
+        topic: str = "support"
+
+    alice = create_agent(
+        FakeChatModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "transfer_to_bob", "args": {}, "id": "to-bob"}
+                    ],
+                )
+            ]
+        ),
+        tools=[create_handoff_tool(agent_name="Bob")],
+        name="Alice",
+    )
+    bob = create_agent(
+        FakeChatModel(
+            responses=[AIMessage(content="Bob here"), AIMessage(content="Bob again")]
+        ),
+        name="Bob",
+    )
+    graph = create_swarm(
+        [alice, bob],  # type: ignore[list-item]
+        default_active_agent="Alice",
+        state_schema=ParentState,
+    ).compile(checkpointer=MemorySaver())
+    config: RunnableConfig = {"configurable": {"thread_id": "case"}}
+
+    fields = graph.get_input_jsonschema()["properties"]
+    assert fields["active_agent"]["anyOf"][0]["enum"] == ["Alice", "Bob"]
+    assert fields["topic"]["default"] == "support"
+    first = graph.invoke({"messages": [("user", "Transfer me")]}, config)  # type: ignore[call-overload]
+    assert first["active_agent"] == "Bob"
+    assert first["messages"][-2].content == "Successfully transferred to Bob"
+    second = graph.invoke({"messages": [("user", "Continue")]}, config)  # type: ignore[call-overload]
+    assert second["messages"][-1].content == "Bob again"
+
+
+def test_basic_swarm_agent_state() -> None:
+    """Test a basic swarm with an extended agent state."""
 
     class SwarmState(AgentState):
         """State schema for the multi-agent swarm."""

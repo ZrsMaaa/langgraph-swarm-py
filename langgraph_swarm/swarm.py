@@ -1,10 +1,10 @@
-from types import UnionType
-from typing import Any, Literal, Union, cast, get_args, get_origin
+from typing import Any, Literal, cast
 from warnings import warn
 
 from langgraph._internal._typing import DeprecatedKwargs
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.pregel import Pregel
+from pydantic import BaseModel, create_model
 from typing_extensions import TypeVar, Unpack
 
 from langgraph_swarm.handoff import get_handoff_destinations
@@ -19,7 +19,7 @@ class SwarmState(MessagesState):
     active_agent: str | None
 
 
-StateSchema = TypeVar("StateSchema", bound=SwarmState)
+StateSchema = TypeVar("StateSchema", bound=SwarmState | BaseModel)
 StateSchemaType = type[StateSchema]
 
 
@@ -28,45 +28,40 @@ def _update_state_schema_agent_names(
     agent_names: list[str],
 ) -> StateSchemaType:
     """Update the state schema to use `Literal` with agent names for 'active_agent'."""
-    active_agent_annotation = state_schema.__annotations__.get("active_agent")
+    if issubclass(state_schema, BaseModel):
+        field = state_schema.model_fields.get("active_agent")
+        active_agent_annotation = field.annotation if field is not None else None
+    else:
+        active_agent_annotation = state_schema.__annotations__.get("active_agent")
     if active_agent_annotation is None:
         msg = "Missing required key 'active_agent' in state_schema"
         raise ValueError(msg)
 
-    # Check if the annotation is str or Optional[str]
-    is_str_type = active_agent_annotation is str
-    is_optional_str = (
-        get_origin(active_agent_annotation) is Union
-        and len(get_args(active_agent_annotation)) == 2
-        and str in get_args(active_agent_annotation)
-        and type(None) in get_args(active_agent_annotation)
-    ) or (
-        get_origin(active_agent_annotation) is UnionType
-        and len(get_args(active_agent_annotation)) == 2
-        and str in get_args(active_agent_annotation)
-        and type(None) in get_args(active_agent_annotation)
-    )
-
-    # We only update if the 'active_agent' is a str or Optional[str]
-    if not (is_str_type or is_optional_str):
+    is_optional_str = active_agent_annotation == (str | None)
+    if active_agent_annotation is not str and not is_optional_str:
         return state_schema
-
-    updated_schema = type(
-        f"{state_schema.__name__}",
-        (state_schema,),
-        {"__annotations__": {**state_schema.__annotations__}},
-    )
 
     # Create the Literal type with agent names
     literal_type = cast("type", Literal.__getitem__(tuple(agent_names)))
 
     # If it was Optional[str], make it Optional[Literal[...]]
-    if is_optional_str:
-        updated_schema.__annotations__["active_agent"] = literal_type | None
-    else:
-        updated_schema.__annotations__["active_agent"] = literal_type
-
-    return updated_schema
+    annotation = literal_type | None if is_optional_str else literal_type
+    if issubclass(state_schema, BaseModel):
+        return create_model(
+            state_schema.__name__,
+            __base__=state_schema,
+            active_agent=(annotation, state_schema.model_fields["active_agent"]),
+        )
+    return type(
+        state_schema.__name__,
+        (state_schema,),
+        {
+            "__annotations__": {
+                **state_schema.__annotations__,
+                "active_agent": annotation,
+            }
+        },
+    )
 
 
 def add_active_agent_router(
@@ -160,8 +155,13 @@ def add_active_agent_router(
             msg,
         )
 
-    def route_to_active_agent(state: dict) -> str:
-        return cast("str", state.get("active_agent", default_active_agent))
+    def route_to_active_agent(state: Any) -> str:
+        active = (
+            getattr(state, "active_agent", None)
+            if isinstance(state, BaseModel)
+            else state.get("active_agent")
+        )
+        return default_active_agent if active is None else cast("str", active)
 
     builder.add_conditional_edges(START, route_to_active_agent, path_map=route_to)
     return builder
@@ -251,11 +251,6 @@ def create_swarm(  # noqa: D417
             stacklevel=2,
         )
         context_schema = cast("type[Any] | None", config_schema)
-
-    active_agent_annotation = state_schema.__annotations__.get("active_agent")
-    if active_agent_annotation is None:
-        msg = "Missing required key 'active_agent' in state_schema"
-        raise ValueError(msg)
 
     if not agents:
         msg = "agents list cannot be empty"
